@@ -12,6 +12,8 @@ from . import config, ui
 from .ai.gemini import Gemini
 from .store import Store
 from .utils import UserError
+from .keepalive import start_keepalive
+import os
 
 log = logging.getLogger("ane")
 
@@ -71,6 +73,8 @@ class AneBot(commands.Bot):
         self.session = aiohttp.ClientSession()
         model = self.store.g.get("model") or config.GEMINI_MODEL
         self.gemini = Gemini(self.session, config.GEMINI_API_KEY, model)
+        port = int(os.getenv("PORT", 10000))
+        await start_keepalive(self, port)
 
         for name in ("ai_chat", "music", "moderation", "utility", "maintenance", "dev"):
             try:
