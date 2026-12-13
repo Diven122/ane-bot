@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import random
 import re
+import shutil
+import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -32,6 +35,39 @@ YDL_BASE = {
     "cachedir": False,
 }
 LOOP_MODES = ("off", "track", "queue")
+
+_cookie_copy: str | None = None
+
+
+def _cookie_path() -> str | None:
+    """Copy the (possibly read-only) cookies file to a writable temp file, once."""
+    global _cookie_copy
+    if _cookie_copy is None:
+        src = config.YT_COOKIES_FILE
+        if src and os.path.isfile(src):
+            dst = os.path.join(tempfile.gettempdir(), "ane_yt_cookies.txt")
+            shutil.copyfile(src, dst)
+            _cookie_copy = dst
+            log.info("Using YouTube cookies from %s", src)
+        else:
+            _cookie_copy = ""
+            if src:
+                log.warning("YT_COOKIES_FILE=%s does not exist", src)
+    return _cookie_copy or None
+
+
+def _ydl_opts(**extra) -> dict:
+    opts = dict(YDL_BASE, **extra)
+    if cookies := _cookie_path():
+        opts["cookiefile"] = cookies
+    if config.YT_PROXY:
+        opts["proxy"] = config.YT_PROXY
+    return opts
+
+
+def is_bot_block(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return "confirm you" in text and "bot" in text
 
 
 def _clean(text: str, limit: int = 90) -> str:
@@ -69,7 +105,7 @@ class Track:
             return
 
         def work() -> str:
-            with yt_dlp.YoutubeDL(YDL_BASE) as ydl:
+            with yt_dlp.YoutubeDL(_ydl_opts()) as ydl:
                 info = ydl.extract_info(self.webpage_url, download=False)
             return info["url"]
 
@@ -77,14 +113,24 @@ class Track:
         self.resolved_at = time.time()
 
 
+def _extract(target: str, opts: dict) -> dict | None:
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        return ydl.extract_info(target, download=False)
+
+
 def _resolve_sync(query: str, requester) -> list[Track]:
     is_url = bool(URL_RE.match(query))
-    opts = dict(YDL_BASE)
+    opts = _ydl_opts()
     if is_url and ("list=" in query or "/playlist" in query or "/sets/" in query):
         opts.update(noplaylist=False, extract_flat="in_playlist", playlistend=config.MUSIC_MAX_QUEUE)
-    target = query if is_url else f"ytsearch1:{query}"
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(target, download=False)
+    try:
+        info = _extract(query if is_url else f"ytsearch1:{query}", opts)
+    except yt_dlp.utils.DownloadError as e:
+        # YouTube blocks many datacenter IPs; for plain searches fall back to SoundCloud
+        if is_url or not config.MUSIC_SOUNDCLOUD_FALLBACK:
+            raise
+        log.warning("YouTube failed (%s). Trying SoundCloud.", "bot check" if is_bot_block(e) else "error")
+        info = _extract(f"scsearch1:{query}", _ydl_opts())
     if not info:
         return []
     entries = info.get("entries")
@@ -394,8 +440,13 @@ class Music(commands.Cog, name="Music"):
         try:
             async with self._extract_sem:
                 tracks = await asyncio.to_thread(_resolve_sync, query.strip(), interaction.user)
-        except Exception:
+        except Exception as e:
             log.exception("resolve failed for %r", query)
+            if is_bot_block(e):
+                raise UserError(
+                    "YouTube is blocking my server right now, so I can't load that. "
+                    "Try a SoundCloud link or search again in a bit."
+                )
             raise UserError("I couldn't load that. Try a different link or search term.")
         if not tracks:
             raise UserError("No results found.")

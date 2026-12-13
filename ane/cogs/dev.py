@@ -11,6 +11,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import config, ui
+from ..ai.gemini import GeminiError
 from ..utils import UserError, human_seconds
 from .maintenance import run_cleanup
 
@@ -158,6 +159,23 @@ class Dev(commands.Cog, name="Dev"):
         self.bot.store.global_.save()
         await interaction.response.send_message(embed=ui.ok(f"Model is now `{name}`."), ephemeral=True)
 
+    @dev.command(name="ai", description="Test the Gemini connection and show latency or the exact error")
+    async def ai(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        g = self.bot.gemini
+        started = time.perf_counter()
+        try:
+            out = await g.generate("Reply with one short word.", [{"role": "user", "parts": [{"text": "Say pong"}]}],
+                                   max_tokens=200, temperature=0)
+        except GeminiError as e:
+            body = ui.kv(model=f"`{g.model}`", fallback=f"`{g.fallback or 'none'}`", error=e.kind,
+                         after=f"{time.perf_counter() - started:.1f}s") + f"\n```{str(e)[:700]}```"
+            await interaction.edit_original_response(embed=ui.fail(body))
+            return
+        body = ui.kv(model=f"`{g.model}`", reply=out[:40], latency=f"{time.perf_counter() - started:.1f}s",
+                     thinking_disabled=str(g.thinking_off))
+        await interaction.edit_original_response(embed=ui.ok(body))
+
     @dev.command(name="sync", description="Re-sync slash commands with Discord")
     async def sync(self, interaction: discord.Interaction):
         await interaction.response.defer(ephemeral=True)
@@ -166,7 +184,7 @@ class Dev(commands.Cog, name="Dev"):
         await interaction.edit_original_response(embed=ui.ok(f"Synced {len(g)} global and {len(d)} dev commands."))
 
     @dev.command(name="reload", description="Hot-reload a cog without restarting")
-    async def reload(self, interaction: discord.Interaction, cog: Literal["ai_chat", "music", "moderation", "utility", "maintenance"]):
+    async def reload(self, interaction: discord.Interaction, cog: Literal["ai_chat", "music", "moderation", "utility", "tools", "maintenance"]):
         await interaction.response.defer(ephemeral=True)
         await self.bot.reload_extension(f"ane.cogs.{cog}")
         await interaction.edit_original_response(embed=ui.ok(f"Reloaded `{cog}`. Run /dev sync if commands changed."))

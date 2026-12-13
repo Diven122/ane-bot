@@ -30,6 +30,7 @@ def _guild_defaults() -> dict:
         },
         "users": {},       # user_id -> {name, first, last, msgs, facts:[{t, at}]}
         "warnings": {},    # user_id -> [{case, mod, reason, at}]
+        "knowledge": [],   # [{id, title, text, at}] taught by admins
         "left_at": None,
     }
 
@@ -39,6 +40,8 @@ def _global_defaults() -> dict:
         "blacklist": {"users": [], "guilds": []},
         "usage": {"day": "", "ai_calls": 0, "ai_errors": 0},
         "model": None,
+        "reminders": [],     # [{id, user, guild, channel, text, due}]
+        "reminder_seq": 0,
     }
 
 

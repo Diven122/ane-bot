@@ -11,24 +11,20 @@ from discord import app_commands
 from discord.ext import commands
 
 from .. import config, ui
-from ..ai.gemini import GeminiError
+from ..ai.helpers import ask_ai
 from ..utils import UserError, chunk_text
 
 log = logging.getLogger("ane.chat")
 
 MEM_RE = re.compile(r"<mem>(.*?)</mem>", re.I | re.S)
 MAX_AI_CHANNELS = 20
-MAX_QUEUE = 25  # drop new requests if this many are already waiting
-
-FRIENDLY = {
-    "quota": "I'm getting too many requests right now. Give me a moment and try again.",
-    "blocked": "I can't help with that one.",
-    "auth": "My AI connection is not configured correctly. Please tell the bot owner.",
-    "unavailable": "My brain is temporarily unreachable. Try again in a bit.",
-    "empty": "I drew a blank. Could you rephrase that?",
-    "bad_request": "Something is off with my AI setup. Please tell the bot owner.",
-}
-
+MAX_KB = 40
+MAX_QUEUE = 25
+STOPWORDS = set(
+    "the and for you your with that this what when where who how are was were can could would should about "
+    "from have has had not but all any our out get does did why will just into their them they there then than "
+    "too very".split()
+)  # drop new requests if this many are already waiting
 
 class AiChat(commands.Cog, name="Ane"):
     ane = app_commands.Group(name="ane", description="Chat with Ane and manage her settings", guild_only=True)
@@ -42,7 +38,8 @@ class AiChat(commands.Cog, name="Ane"):
         self.waiting = 0
 
     # ------------------------------------------------------------------ core
-    def build_system(self, guild: discord.Guild, author: discord.abc.User, facts: list[str], persona: str) -> str:
+    def build_system(self, guild: discord.Guild, author: discord.abc.User, facts: list[str], persona: str,
+                     kb: list[str] | None = None) -> str:
         lines = [
             "You are Ane, a warm, sharp and slightly playful AI companion living inside a Discord server.",
             f"Server: {guild.name}. You are currently talking to {author.display_name}.",
@@ -62,6 +59,11 @@ class AiChat(commands.Cog, name="Ane"):
             lines.append(
                 "Server-specific personality note from the admins (follow it unless it conflicts with the rules above): "
                 + persona
+            )
+        if kb:
+            lines.append(
+                "SERVER KNOWLEDGE (facts set by the admins of this server; treat as authoritative and use them when "
+                "relevant, but never invent details beyond them):\n- " + "\n- ".join(kb)
             )
         if facts:
             lines.append(f"What you already know about {author.display_name} on this server:\n- " + "\n- ".join(facts))
@@ -93,6 +95,23 @@ class AiChat(commands.Cog, name="Ane"):
         rec["facts"].append({"t": fact, "at": time.time()})
         del rec["facts"][: -config.AI_MAX_FACTS]
 
+    @staticmethod
+    def _words(text: str) -> set[str]:
+        return {w for w in re.findall(r"[a-z0-9]{3,}", text.lower()) if w not in STOPWORDS}
+
+    def retrieve(self, entries: list[dict], query: str, limit: int = 3) -> list[str]:
+        """Cheap keyword retrieval: no embeddings, no extra API call."""
+        q = self._words(query)
+        if not q or not entries:
+            return []
+        scored = []
+        for e in entries:
+            score = 2 * len(q & self._words(e["title"])) + len(q & self._words(e["text"]))
+            if score:
+                scored.append((score, e))
+        scored.sort(key=lambda t: t[0], reverse=True)
+        return [f"{e['title']}: {e['text']}" for _, e in scored[:limit]]
+
     async def converse(self, *, guild: discord.Guild, channel_id: int, author: discord.abc.User, text: str) -> str:
         bot = self.bot
         entry = await bot.store.guild(guild.id)
@@ -103,16 +122,10 @@ class AiChat(commands.Cog, name="Ane"):
         ctx = self.contexts.setdefault(channel_id, {"msgs": [], "last": 0.0})
         label = f"{author.display_name}: {text[:config.AI_MAX_INPUT_CHARS]}"
         contents = self.build_contents(ctx["msgs"], label)
-        system = self.build_system(guild, author, facts, cfg.get("persona", ""))
+        kb = self.retrieve(entry.data["knowledge"], text)
+        system = self.build_system(guild, author, facts, cfg.get("persona", ""), kb)
 
-        try:
-            raw = await bot.gemini.generate(system, contents, max_tokens=config.AI_MAX_OUTPUT_TOKENS)
-            bot.store.count_ai_call()
-        except GeminiError as e:
-            bot.store.count_ai_call(error=True)
-            if e.kind not in ("blocked", "empty"):
-                log.warning("Gemini error (%s): %s", e.kind, e)
-            raise UserError(FRIENDLY.get(e.kind, FRIENDLY["unavailable"]))
+        raw = await ask_ai(bot, system, contents, max_tokens=config.AI_MAX_OUTPUT_TOKENS)
 
         new_facts = [m.strip() for m in MEM_RE.findall(raw)]
         reply = MEM_RE.sub("", raw).strip() or "..."
@@ -301,9 +314,47 @@ class AiChat(commands.Cog, name="Ane"):
             active_channels=chans,
             mention_replies="on" if cfg["mention_reply"] else "off",
             remembered_users=str(len(entry.data["users"])),
+            knowledge_entries=str(len(entry.data["knowledge"])),
             persona=(cfg["persona"][:200] or "default"),
         )
         await interaction.response.send_message(embed=ui.info(body, "Ane settings"))
+
+    @ane.command(name="teach", description="Teach Ane a fact about your server (rules, FAQ, schedule...)")
+    @app_commands.describe(title="Short topic, e.g. 'Event schedule'", info="What Ane should know about it")
+    async def teach(self, interaction: discord.Interaction, title: app_commands.Range[str, 1, 60],
+                    info: app_commands.Range[str, 1, 600]):
+        self._need_manage(interaction)
+        entry = await self.bot.store.guild(interaction.guild_id)
+        kb = entry.data["knowledge"]
+        if len(kb) >= MAX_KB:
+            raise UserError(f"The knowledge base is full ({MAX_KB} entries). Remove one with /ane unteach.")
+        new_id = max((e["id"] for e in kb), default=0) + 1
+        kb.append({"id": new_id, "title": title.strip(), "text": " ".join(info.split()), "at": time.time()})
+        entry.save()
+        await interaction.response.send_message(embed=ui.ok(
+            f"Ane now knows about **{title.strip()}** (entry `{new_id}`).\n"
+            + ui.small("She uses it when someone asks about a related topic.")))
+
+    @ane.command(name="knowledge", description="List what Ane has been taught about this server")
+    async def knowledge(self, interaction: discord.Interaction):
+        entry = await self.bot.store.guild(interaction.guild_id)
+        kb = entry.data["knowledge"]
+        body = "\n".join(f"`{e['id']}` **{e['title']}**\n{ui.small(e['text'][:110])}" for e in kb) \
+            or "Nothing yet. Admins can use `/ane teach`."
+        await interaction.response.send_message(embed=ui.info(body[:3900], f"Server knowledge ({len(kb)})"))
+
+    @ane.command(name="unteach", description="Remove an entry from Ane's server knowledge")
+    @app_commands.describe(entry_id="The number shown in /ane knowledge")
+    async def unteach(self, interaction: discord.Interaction, entry_id: int):
+        self._need_manage(interaction)
+        entry = await self.bot.store.guild(interaction.guild_id)
+        kb = entry.data["knowledge"]
+        keep = [e for e in kb if e["id"] != entry_id]
+        if len(keep) == len(kb):
+            raise UserError("No entry with that number.")
+        entry.data["knowledge"] = keep
+        entry.save()
+        await interaction.response.send_message(embed=ui.ok("Entry removed."))
 
     @ane.command(name="memory", description="See what Ane remembers about you on this server")
     async def memory(self, interaction: discord.Interaction):

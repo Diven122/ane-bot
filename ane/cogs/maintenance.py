@@ -61,6 +61,14 @@ async def run_cleanup(bot) -> Counter:
             entry.save()
         await asyncio.sleep(0)  # be nice to the event loop on large installs
 
+    # reminders that are more than a week overdue (bot was offline / channel gone)
+    reminders = store.g["reminders"]
+    keep = [r for r in reminders if time.time() - r["due"] < 7 * 86400]
+    if len(keep) != len(reminders):
+        rep["reminders_pruned"] += len(reminders) - len(keep)
+        store.g["reminders"] = keep
+        store.global_.save()
+
     # RAM
     chat = bot.get_cog("Ane")
     if chat:

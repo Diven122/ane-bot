@@ -10,10 +10,9 @@ from discord.ext import commands
 
 from . import config, ui
 from .ai.gemini import Gemini
+from .keepalive import start_keepalive
 from .store import Store
 from .utils import UserError
-from .keepalive import start_keepalive
-import os
 
 log = logging.getLogger("ane")
 
@@ -67,16 +66,19 @@ class AneBot(commands.Bot):
         self.store = Store(config.DATA_DIR)
         self.session: aiohttp.ClientSession | None = None
         self.gemini: Gemini | None = None
+        self._keepalive = None
 
     async def setup_hook(self) -> None:
         await self.store.start()
         self.session = aiohttp.ClientSession()
         model = self.store.g.get("model") or config.GEMINI_MODEL
-        self.gemini = Gemini(self.session, config.GEMINI_API_KEY, model)
-        port = int(os.getenv("PORT", 10000))
-        await start_keepalive(self, port)
+        self.gemini = Gemini(self.session, config.GEMINI_API_KEY, model,
+                             config.GEMINI_FALLBACK_MODEL, config.GEMINI_TIMEOUT)
 
-        for name in ("ai_chat", "music", "moderation", "utility", "maintenance", "dev"):
+        if config.KEEPALIVE_PORT:
+            self._keepalive = await start_keepalive(self, config.KEEPALIVE_PORT)
+
+        for name in ("ai_chat", "music", "moderation", "utility", "tools", "maintenance", "dev"):
             try:
                 await self.load_extension(f"ane.cogs.{name}")
             except Exception:
@@ -115,6 +117,8 @@ class AneBot(commands.Bot):
 
     async def close(self) -> None:
         await self.store.close()
+        if self._keepalive:
+            await self._keepalive.cleanup()
         if self.session:
             await self.session.close()
         await super().close()

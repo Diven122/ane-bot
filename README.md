@@ -16,6 +16,7 @@ ane/
     music.py             player, queue, now-playing card with buttons
     moderation.py        kick/ban/timeout/warn/purge/lock/modlog ...
     utility.py           help, ping, serverinfo, userinfo, avatar
+    tools.py             /catchup, /remind, /poll
     maintenance.py       automatic cleanup loop
     dev.py               developer-only /dev commands
 data/                    created at runtime (git-ignored)
@@ -56,6 +57,16 @@ FFmpeg is bundled through `imageio-ffmpeg`, so you do not have to install it. If
 
 Memory is isolated per server: what Ane learns in one server is never used in another.
 
+### What makes Ane different: server knowledge and productivity tools
+
+* **Server knowledge base:** admins teach Ane facts with `/ane teach title:"Game night" info:"Fridays 8pm UTC in #events"`.
+  When a member asks something related, the best matching entries are injected into her prompt (simple keyword
+  matching, no extra API call). Manage with `/ane knowledge` and `/ane unteach`. Max 40 entries per server.
+* **`/catchup`:** Ane reads the last 10-200 messages of the channel and writes a summary with decisions,
+  open questions and action items. Private by default. The messages are sent to Gemini for this, so mention it in your server rules.
+* **`/remind add|list|cancel`:** reminders that survive restarts (stored globally, delivered in the channel or by DM if it is gone).
+* **`/poll`:** button polls with live result bars and an End button. Polls live in RAM, so they stop updating if the bot restarts.
+
 ## 3. Developer commands (only in `DEV_GUILD_ID`, only `OWNER_IDS`)
 
 | Command | What it does |
@@ -67,6 +78,7 @@ Memory is isolated per server: what Ane learns in one server is never used in an
 | `/dev forget guild_id user_id` | delete one user's memory |
 | `/dev block user\|server id` / `unblock` / `blocklist` | global blacklist (can also leave the server) |
 | `/dev leave guild_id` | leave a server |
+| `/dev ai` | test Gemini: shows latency, or the exact error and which model failed |
 | `/dev model name` | switch Gemini model live (persisted) |
 | `/dev reload cog` / `/dev sync` / `/dev flush` | hot reload code, re-sync commands, write data now |
 
@@ -78,10 +90,24 @@ Memory is isolated per server: what Ane learns in one server is never used in an
   users inactive for `MEMORY_USER_TTL_DAYS` (60), facts older than `MEMORY_FACT_TTL_DAYS` (180),
   warnings older than `WARNING_TTL_DAYS` (365), data of servers the bot left (after 30 days),
   expired chat contexts, cooldown entries and idle RAM caches. Facts per user are capped (`AI_MAX_FACTS_PER_USER`).
+* Gemini client: thinking is switched off for speed (auto-disabled if the model rejects it), 20 s timeout,
+  optional `GEMINI_FALLBACK_MODEL` used when the main model times out or hits quota.
 * Gemini calls: per-user cooldown, concurrency limit, request queue cap, retries with backoff.
 * Music: one player task per server, stream URLs resolved lazily, auto-leave when idle (120 s) or alone (60 s).
 
-## 5. Things to know
+## 5. YouTube "Sign in to confirm you're not a bot"
+
+YouTube blocks most cloud/datacenter IPs. In order of reliability:
+
+1. **Run the bot on your own PC** for music (home IPs are rarely blocked).
+2. **Cookies:** export `cookies.txt` from a *throwaway* Google account (browser extension "Get cookies.txt LOCALLY",
+   while logged in to YouTube in a private window). On Render add it under *Environment -> Secret Files* as `cookies.txt`
+   and set `YT_COOKIES_FILE=/etc/secrets/cookies.txt`. Cookies expire, so you may need to refresh them, and the
+   account can get flagged, so never use your main account.
+3. **SoundCloud fallback** is on by default: text searches fall back to SoundCloud if YouTube fails. SoundCloud links work directly.
+4. A residential proxy (`YT_PROXY`) or a Lavalink server are the paid/heavier options.
+
+## 6. Things to know
 
 * **Music and hosting:** YouTube often blocks datacenter IPs. It usually works from a home PC or some VPSs,
   but may fail on Render/other cloud hosts. Keep `yt-dlp` updated (`pip install -U yt-dlp`). Spotify links are not supported.

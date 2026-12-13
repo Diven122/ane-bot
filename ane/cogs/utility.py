@@ -39,7 +39,7 @@ class Utility(commands.Cog, name="Utility"):
                 if len(text) > 1000:
                     text = text[:990].rsplit("\n", 1)[0] + "\n..."
                 fields.append((cog.qualified_name, text, False))
-        order = {"Ane": 0, "Music": 1, "Moderation": 2, "Utility": 3}
+        order = {"Ane": 0, "Tools": 1, "Music": 2, "Moderation": 3, "Utility": 4}
         fields.sort(key=lambda f: order.get(f[0], 9))
         await interaction.response.send_message(embed=ui.card(intro, fields=fields, color=ui.ACCENT), ephemeral=True)
 
