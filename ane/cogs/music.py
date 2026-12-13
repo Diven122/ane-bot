@@ -25,7 +25,17 @@ log = logging.getLogger("ane.music")
 URL_RE = re.compile(r"^https?://", re.I)
 STREAM_TTL = 15 * 60  # re-resolve stream URLs older than this
 FFMPEG_BEFORE = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+class _QuietLogger:
+    """Keep yt-dlp from printing big error banners; failures are handled and logged by our own code."""
+
+    def debug(self, msg): pass
+    def info(self, msg): pass
+    def warning(self, msg): pass
+    def error(self, msg): log.debug("yt-dlp: %s", msg)
+
+
 YDL_BASE = {
+    "logger": _QuietLogger(),
     "format": "bestaudio/best",
     "quiet": True,
     "no_warnings": True,
@@ -118,25 +128,86 @@ def _extract(target: str, opts: dict) -> dict | None:
         return ydl.extract_info(target, download=False)
 
 
-def _resolve_sync(query: str, requester) -> list[Track]:
+SOURCES = {"youtube": "ytsearch", "soundcloud": "scsearch"}
+
+
+def _resolve_sync(query: str, requester, source: str = "auto") -> list[Track]:
     is_url = bool(URL_RE.match(query))
     opts = _ydl_opts()
     if is_url and ("list=" in query or "/playlist" in query or "/sets/" in query):
         opts.update(noplaylist=False, extract_flat="in_playlist", playlistend=config.MUSIC_MAX_QUEUE)
-    try:
-        info = _extract(query if is_url else f"ytsearch1:{query}", opts)
-    except yt_dlp.utils.DownloadError as e:
-        # YouTube blocks many datacenter IPs; for plain searches fall back to SoundCloud
-        if is_url or not config.MUSIC_SOUNDCLOUD_FALLBACK:
-            raise
-        log.warning("YouTube failed (%s). Trying SoundCloud.", "bot check" if is_bot_block(e) else "error")
-        info = _extract(f"scsearch1:{query}", _ydl_opts())
+
+    if is_url:
+        info = _extract(query, opts)
+    elif source in SOURCES:
+        info = _extract(f"{SOURCES[source]}1:{query}", opts)
+    else:  # auto: YouTube first, SoundCloud if YouTube fails (e.g. datacenter IP block)
+        try:
+            info = _extract(f"ytsearch1:{query}", opts)
+        except yt_dlp.utils.DownloadError as e:
+            if not config.MUSIC_SOUNDCLOUD_FALLBACK:
+                raise
+            log.warning("YouTube failed (%s). Trying SoundCloud.", "bot check" if is_bot_block(e) else "error")
+            info = _extract(f"scsearch1:{query}", _ydl_opts())
     if not info:
         return []
     entries = info.get("entries")
     if entries is None:
         return [Track.from_info(info, requester)]
     return [Track.from_info(e, requester) for e in entries if e]
+
+
+def _search_sync(query: str, requester, source: str, count: int = 5) -> list[Track]:
+    """Fast flat search (metadata only); the stream URL is resolved when the track actually plays."""
+    info = _extract(f"{SOURCES[source]}{count}:{query}", _ydl_opts(extract_flat=True))
+    entries = [e for e in (info or {}).get("entries") or [] if e and e.get("title")]
+    return [Track.from_info(e, requester) for e in entries][:count]
+
+
+class SearchView(discord.ui.View):
+    """Pick one of the search results with a button. Only the person who searched can use it."""
+
+    def __init__(self, cog: "Music", requester: discord.abc.User, tracks: list[Track]):
+        super().__init__(timeout=60)
+        self.cog, self.requester, self.tracks = cog, requester, tracks
+        self.message: discord.Message | None = None
+        for i in range(len(tracks)):
+            btn = discord.ui.Button(label=str(i + 1), style=discord.ButtonStyle.secondary)
+            btn.callback = self._pick(i)
+            self.add_item(btn)
+        cancel = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.danger)
+        cancel.callback = self._cancel
+        self.add_item(cancel)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.requester.id:
+            await interaction.response.send_message(
+                embed=ui.fail("This menu belongs to someone else. Run /search yourself."), ephemeral=True)
+            return False
+        return True
+
+    def _pick(self, index: int):
+        async def callback(interaction: discord.Interaction):
+            await interaction.response.defer()
+            try:
+                embed = await self.cog._enqueue(interaction.guild, interaction.user, interaction.channel,
+                                                [self.tracks[index]])
+            except UserError as e:
+                embed = ui.fail(str(e))
+            await interaction.edit_original_response(embed=embed, view=None)
+            self.stop()
+        return callback
+
+    async def _cancel(self, interaction: discord.Interaction):
+        await interaction.response.edit_message(embed=ui.info("Search cancelled."), view=None)
+        self.stop()
+
+    async def on_timeout(self) -> None:
+        if self.message:
+            try:
+                await self.message.edit(embed=ui.info("Search expired."), view=None)
+            except discord.HTTPException:
+                pass
 
 
 class PlayerView(discord.ui.View):
@@ -423,43 +494,33 @@ class Music(commands.Cog, name="Music"):
             await self.destroy(guild_id, message="Everyone left, so I left too.")
 
     # ---------- commands ----------
-    @app_commands.command(name="play", description="Play a song or playlist from a search or link")
-    @app_commands.describe(query="Song name or link (YouTube, SoundCloud and more)")
-    @app_commands.guild_only()
-    async def play(self, interaction: discord.Interaction, query: app_commands.Range[str, 1, 300]):
-        user_vc = self._user_vc(interaction)
-        me = interaction.guild.me
-        perms = user_vc.permissions_for(me)
+    # ---------- shared helpers ----------
+    def _voice_for(self, member: discord.Member, guild: discord.Guild):
+        voice = getattr(member, "voice", None)
+        if not voice or not voice.channel:
+            raise UserError("Join a voice channel first.")
+        user_vc = voice.channel
+        perms = user_vc.permissions_for(guild.me)
         if not (perms.connect and perms.speak):
             raise UserError("I need **Connect** and **Speak** permissions in that voice channel.")
-        vc = interaction.guild.voice_client
-        if vc and vc.channel != user_vc:
+        if guild.voice_client and guild.voice_client.channel != user_vc:
             raise UserError("I'm already playing in another voice channel.")
+        return user_vc
 
-        await interaction.response.defer()
-        try:
-            async with self._extract_sem:
-                tracks = await asyncio.to_thread(_resolve_sync, query.strip(), interaction.user)
-        except Exception as e:
-            log.exception("resolve failed for %r", query)
-            if is_bot_block(e):
-                raise UserError(
-                    "YouTube is blocking my server right now, so I can't load that. "
-                    "Try a SoundCloud link or search again in a bit."
-                )
-            raise UserError("I couldn't load that. Try a different link or search term.")
-        if not tracks:
-            raise UserError("No results found.")
-
-        player = self.players.get(interaction.guild_id)
+    async def _enqueue(self, guild: discord.Guild, member: discord.Member, channel, tracks: list[Track]) -> discord.Embed:
+        """Join voice if needed, queue the tracks and return the confirmation card."""
+        user_vc = self._voice_for(member, guild)
+        player = self.players.get(guild.id)
         if player is None:
             try:
-                vc = vc or await user_vc.connect(self_deaf=True, timeout=20)
+                if not guild.voice_client:
+                    await user_vc.connect(self_deaf=True, timeout=20)
             except Exception:
-                raise UserError("I couldn't join that voice channel.")
-            player = self.players[interaction.guild_id] = GuildPlayer(self, interaction.guild, interaction.channel)
+                log.exception("Voice connect failed in guild %s", guild.id)
+                raise UserError("I couldn't join that voice channel. The owner can check the logs for the reason.")
+            player = self.players[guild.id] = GuildPlayer(self, guild, channel)
         elif player.vc is None:
-            await self.destroy(interaction.guild_id)
+            await self.destroy(guild.id)
             raise UserError("The voice connection dropped. Please run the command again.")
 
         room = config.MUSIC_MAX_QUEUE - len(player.queue)
@@ -473,15 +534,78 @@ class Music(commands.Cog, name="Music"):
         if len(tracks) == 1:
             t = tracks[0]
             where = "Starting now" if ahead == 0 else f"Position {ahead + 1} in queue"
-            embed = ui.card(
+            return ui.card(
                 f"{ui.small('ADDED TO QUEUE')}\n**[{_clean(t.title)}]({t.webpage_url})**\n"
                 f"{_clean(t.uploader or '', 60)}  ·  {fmt_duration(t.duration)}\n{ui.small(where)}",
                 thumbnail=t.thumbnail,
             )
-        else:
-            total = sum(t.duration or 0 for t in tracks)
-            embed = ui.card(f"{ui.small('PLAYLIST ADDED')}\n**{len(tracks)} tracks** queued  ·  {fmt_duration(total)}")
+        total = sum(t.duration or 0 for t in tracks)
+        return ui.card(f"{ui.small('PLAYLIST ADDED')}\n**{len(tracks)} tracks** queued  ·  {fmt_duration(total)}")
+
+    @staticmethod
+    def _explain(e: Exception) -> UserError:
+        if is_bot_block(e):
+            return UserError(
+                "YouTube is blocking my server right now. Try `/search` with source **SoundCloud**, "
+                "or paste a SoundCloud link."
+            )
+        return UserError("I couldn't load that. Try a different link or search term.")
+
+    # ---------- commands ----------
+    @app_commands.command(name="play", description="Play a song or playlist from a search or link")
+    @app_commands.describe(query="Song name or link (YouTube, SoundCloud and more)",
+                           source="Where to search when you type a name (links ignore this)")
+    @app_commands.choices(source=[
+        app_commands.Choice(name="Automatic (YouTube, then SoundCloud)", value="auto"),
+        app_commands.Choice(name="YouTube", value="youtube"),
+        app_commands.Choice(name="SoundCloud", value="soundcloud"),
+    ])
+    @app_commands.guild_only()
+    async def play(self, interaction: discord.Interaction, query: app_commands.Range[str, 1, 300],
+                   source: app_commands.Choice[str] | None = None):
+        self._voice_for(interaction.user, interaction.guild)  # fail early, before searching
+        await interaction.response.defer()
+        try:
+            async with self._extract_sem:
+                tracks = await asyncio.to_thread(
+                    _resolve_sync, query.strip(), interaction.user, source.value if source else "auto")
+        except Exception as e:
+            log.exception("resolve failed for %r", query)
+            raise self._explain(e)
+        if not tracks:
+            raise UserError("No results found.")
+        embed = await self._enqueue(interaction.guild, interaction.user, interaction.channel, tracks)
         await interaction.edit_original_response(embed=embed)
+
+    @app_commands.command(name="search", description="Search and pick from the top 5 results")
+    @app_commands.describe(query="What to search for", source="Where to search (default YouTube)")
+    @app_commands.choices(source=[
+        app_commands.Choice(name="YouTube", value="youtube"),
+        app_commands.Choice(name="SoundCloud", value="soundcloud"),
+    ])
+    @app_commands.guild_only()
+    async def search(self, interaction: discord.Interaction, query: app_commands.Range[str, 1, 200],
+                     source: app_commands.Choice[str] | None = None):
+        self._voice_for(interaction.user, interaction.guild)
+        src = source.value if source else "youtube"
+        await interaction.response.defer()
+        try:
+            async with self._extract_sem:
+                tracks = await asyncio.to_thread(_search_sync, query.strip(), interaction.user, src)
+        except Exception as e:
+            log.exception("search failed for %r", query)
+            raise self._explain(e)
+        if not tracks:
+            raise UserError("No results found.")
+        lines = [
+            f"`{i}`  [{_clean(t.title, 70)}]({t.webpage_url})\n{ui.small(_clean(t.uploader or 'Unknown', 40) + '  ·  ' + fmt_duration(t.duration))}"
+            for i, t in enumerate(tracks, 1)
+        ]
+        embed = ui.card("\n".join(lines), title=f"Results for \"{query[:60]}\"", color=ui.ACCENT,
+                        footer=f"{src.title()}  ·  pick a number within 60 seconds")
+        view = SearchView(self, interaction.user, tracks)
+        await interaction.edit_original_response(embed=embed, view=view)
+        view.message = await interaction.original_response()
 
     @app_commands.command(name="pause", description="Pause playback")
     @app_commands.guild_only()
