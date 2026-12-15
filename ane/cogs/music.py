@@ -353,6 +353,7 @@ class GuildPlayer:
                 try:
                     await track.ensure_stream()
                     print("TRACK:", track.title)
+                    print("WEBPAGE URL:", track.webpage_url)
                     print("STREAM URL:", track.stream_url)
                     source = discord.PCMVolumeTransformer(
                         discord.FFmpegPCMAudio(
