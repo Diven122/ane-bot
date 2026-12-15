@@ -346,6 +346,8 @@ class GuildPlayer:
                     return
                 try:
                     await track.ensure_stream()
+                    print("TRACK:", track.title)
+                    print("STREAM URL:", track.stream_url)
                     source = discord.PCMVolumeTransformer(
                         discord.FFmpegPCMAudio(
                             track.stream_url,
@@ -355,9 +357,22 @@ class GuildPlayer:
                         ),
                         volume=self.volume,
                     )
-                except Exception:
+                except Exception as e:
+                    print("\n" + "=" * 60)
+                    print("MUSIC PLAYBACK ERROR")
+                    print("Track:", track.title)
+                    print("URL:", track.webpage_url)
+                    print("Stream URL:", track.stream_url)
+                    print("Exception:", repr(e))
+                    print("=" * 60 + "\n")
+
                     log.exception("Could not start %s", track.webpage_url)
-                    await self.notify(ui.fail(f"Could not play **{_clean(track.title)}**. Skipping it."))
+
+                    await self.notify(
+                        ui.fail(
+                            f"Could not play **{_clean(track.title)}**. Skipping it."
+                        )
+                    )
                     self.current = None
                     continue
 
