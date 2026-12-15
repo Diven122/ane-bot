@@ -388,8 +388,10 @@ class GuildPlayer:
                     loop.call_soon_threadsafe(self.song_done.set)
 
                 vc.play(source, after=after)
+                print("IS PLAYING:", vc.is_playing())
                 self.started_at, self.paused_at = time.monotonic(), None
                 await self.post_card()
+                print("POSTED NOW PLAYING CARD")
                 await self.song_done.wait()
                 await self.clear_card()
         except asyncio.CancelledError:
