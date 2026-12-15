@@ -274,6 +274,7 @@ class GuildPlayer:
         self.card: discord.Message | None = None
         self.card_view: PlayerView | None = None
         self._force_next = False
+        print("CREATING PLAYER TASK FOR", guild.id)
         self.task = asyncio.create_task(self._run(), name=f"player-{guild.id}")
 
     # ---------- controls ----------
@@ -320,6 +321,7 @@ class GuildPlayer:
 
     # ---------- player loop ----------
     async def _run(self) -> None:
+        print("PLAYER TASK STARTED")
         loop = asyncio.get_running_loop()
         try:
             print("PLAYER TASK STARTED")
