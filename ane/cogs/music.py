@@ -21,6 +21,7 @@ from .. import config, ui
 from ..utils import UserError, ffmpeg_path, fmt_duration
 
 log = logging.getLogger("ane.music")
+print("MUSIC COG FILE LOADED")
 
 URL_RE = re.compile(r"^https?://", re.I)
 STREAM_TTL = 15 * 60  # re-resolve stream URLs older than this
