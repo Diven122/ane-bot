@@ -389,6 +389,12 @@ class GuildPlayer:
                     loop.call_soon_threadsafe(self.song_done.set)
 
                 vc.play(source, after=after)
+                await self.notify(
+                    ui.info(
+                        f"DEBUG\n"
+                        f"is_playing={vc.is_playing()}"
+                    )
+                )
                 print("IS PLAYING:", vc.is_playing())
                 self.started_at, self.paused_at = time.monotonic(), None
                 await self.post_card()
