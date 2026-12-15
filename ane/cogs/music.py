@@ -352,9 +352,14 @@ class GuildPlayer:
                     return
                 try:
                     await track.ensure_stream()
-                    print("TRACK:", track.title)
-                    print("WEBPAGE URL:", track.webpage_url)
-                    print("STREAM URL:", track.stream_url)
+                    await self.notify(
+                        ui.info(
+                            f"DEBUG\n\n"
+                            f"URL Exists: {track.stream_url is not None}\n"
+                            f"Length: {len(track.stream_url) if track.stream_url else 0}\n"
+                            f"StartsWithHTTP: {str(track.stream_url).startswith('http')}"
+                        )
+                    )
                     source = discord.PCMVolumeTransformer(
                         discord.FFmpegPCMAudio(
                             track.stream_url,
