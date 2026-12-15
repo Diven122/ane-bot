@@ -322,6 +322,7 @@ class GuildPlayer:
     async def _run(self) -> None:
         loop = asyncio.get_running_loop()
         try:
+            print("PLAYER TASK STARTED")
             while True:
                 self.song_done.clear()
                 if self.loop == "track" and self.current and not self._force_next:
@@ -338,8 +339,10 @@ class GuildPlayer:
                             await self.cog.destroy(self.guild.id, message="Queue finished. Leaving the voice channel.")
                             return
                     track = self.queue.popleft()
+                    print("QUEUE POPPED:", track.title)
                 self._force_next = False
                 self.current = track
+                print("CURRENT TRACK SET:", track.title)
 
                 vc = self.vc
                 if vc is None:
