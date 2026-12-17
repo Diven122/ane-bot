@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import os
 import pkgutil
 
 import aiohttp
 import discord
+import wavelink
 from discord import app_commands
 from discord.ext import commands
 
@@ -67,6 +69,7 @@ class AneBot(commands.Bot):
         self.session: aiohttp.ClientSession | None = None
         self.gemini: Gemini | None = None
         self._keepalive = None
+        self.lavalink_connected = False
 
     async def setup_hook(self) -> None:
         await self.store.start()
@@ -78,6 +81,18 @@ class AneBot(commands.Bot):
         if config.KEEPALIVE_PORT:
             self._keepalive = await start_keepalive(self, config.KEEPALIVE_PORT)
 
+        uri = os.getenv("LAVALINK_URI", "").rstrip("/")
+        password = os.getenv("LAVALINK_PASSWORD", "")
+        if uri and password:
+            try:
+                node = wavelink.Node(uri=uri, password=password)
+                await wavelink.Pool.connect(nodes=[node], client=self)
+                self.lavalink_connected = True
+                log.info("Lavalink node connection initialized")
+            except Exception:
+                log.exception("Lavalink connection failed; other bot features remain available")
+        else:
+            log.warning("LAVALINK_URI or LAVALINK_PASSWORD missing; music unavailable")
         for name in ("ai_chat", "music", "moderation", "utility", "tools", "maintenance", "dev"):
             try:
                 await self.load_extension(f"ane.cogs.{name}")
